@@ -163,18 +163,22 @@ jobs:
       # ----------------------------------------------------------------------
       # 3. Caches (the user picked the "aggressive" profile)
       # ----------------------------------------------------------------------
-      - name: Restore ccache
-        # Use ccache (NOT sccache): OpenWrt's build system has native
-        # ccache support via CONFIG_CCACHE=y and its toolchain wrappers
-        # invoke `ccache gcc`. sccache is built for Rust/LLVM and would
-        # never be called for OpenWrt's C/C++ cross-compilation, leaving
-        # its cache dir empty — which is exactly the "Path Validation
-        # Error: path does not exist" failure we hit before.
-        uses: hendrikmuhs/ccache-action@v1.2
+      # NOTE: we cache openwrt/.ccache with a plain actions/cache step, NOT
+      # with hendrikmuhs/ccache-action. OpenWrt's rules.mk forces
+      #   CCACHE_DIR := $(TOPDIR)/.ccache
+      # (i.e. openwrt/.ccache) whenever CONFIG_CCACHE is on, overriding any
+      # CCACHE_DIR the action would export — so a third-party action would
+      # always restore/save the wrong directory (~/.cache/ccache) and the
+      # post-job save would end up empty. openwrt/.ccache is exactly where
+      # OpenWrt writes, so caching that path directly is the only correct
+      # option.
+      - name: Cache ccache (openwrt/.ccache, OpenWrt's own cache dir)
+        uses: actions/cache@v4
         with:
-          key: openwrt-${{ inputs.openwrt_version }}-rpi4-ccache
-          max-size: "2G"
-          variant: ccache
+          path: openwrt/.ccache
+          key: ccache-${{ inputs.openwrt_version }}-rpi4-${{ hashFiles('custom-config/**/config.txt') }}
+          restore-keys: |
+            ccache-${{ inputs.openwrt_version }}-rpi4-
 
       - name: Cache dl/ (downloaded upstream sources)
         uses: actions/cache@v4
@@ -223,12 +227,20 @@ jobs:
           fi
 
           # Enable OpenWrt's native ccache support so compiler invocations
-          # go through `ccache gcc`. Combined with the ccache-action above
-          # (which sets CCACHE_DIR=~/.ccache), this is what actually fills
-          # the cache. Without CONFIG_CCACHE=y the build ignores ccache
-          # entirely and the post-job save fails with "path does not exist".
+          # go through `ccache gcc`.
+          #
+          # GOTCHA (hit on the first real run): CONFIG_CCACHE is declared as
+          #   config CCACHE
+          #       bool "Use ccache" if DEVEL
+          # in config/Config-devel.in — the option is INVISIBLE unless
+          # CONFIG_DEVEL=y is also set. Kconfig drops invisible options'
+          # user values, so `make defconfig` silently discarded a bare
+          # CONFIG_CCACHE=y. Both lines are required.
+          # rules.mk then forces CCACHE_DIR to $(TOPDIR)/.ccache, which is
+          # what the ccache cache step above persists.
+          echo "CONFIG_DEVEL=y" >> .config
           echo "CONFIG_CCACHE=y" >> .config
-          echo "Added CONFIG_CCACHE=y to .config"
+          echo "Added CONFIG_DEVEL=y + CONFIG_CCACHE=y to .config"
 
       - name: Update feeds (use only feeds.conf.default from the tag)
         working-directory: openwrt
@@ -252,25 +264,26 @@ jobs:
             '^CONFIG_TARGET_bcm27xx|^CONFIG_TARGET_KERNEL_PARTSIZE|^CONFIG_TARGET_ROOTFS_PARTSIZE|^CONFIG_PACKAGE_kmod-' \
             .config || true
 
+          # Confirm the developer options survived defconfig — if CONFIG_CCACHE
+          # got dropped here the whole build would silently skip caching.
+          # (This is exactly what happened on the first run.)
+          echo "=== Developer options (ccache) ==="
+          grep -E '^CONFIG_DEVEL|^CONFIG_CCACHE' .config || {
+            echo "::error::CONFIG_DEVEL/CONFIG_CCACHE were dropped by make defconfig."
+            exit 1
+          }
+
       # ----------------------------------------------------------------------
       # 5. Build
       # ----------------------------------------------------------------------
       - name: Build OpenWrt
         working-directory: openwrt
-        # CCACHE_DIR, CCACHE_COMPRESS etc. are exported by
-        # hendrikmuhs/ccache-action in the earlier step via $GITHUB_ENV,
-        # so they are already in this step's environment — do NOT re-set
-        # them here, because that would overwrite a possibly-empty
-        # ${{ env.CCACHE_DIR }} reference and break OpenWrt's ccache
-        # lookup.
+        # Do NOT export CCACHE_DIR here: OpenWrt's rules.mk forces
+        #   CCACHE_DIR := $(TOPDIR)/.ccache
+        # whenever CONFIG_CCACHE is on, so any value we set is overridden
+        # anyway, and setting a wrong one would only confuse the final
+        # `ccache -s` report below.
         run: |
-          # Belt-and-suspenders: make sure CCACHE_DIR is visible to `make`.
-          # If ccache-action already set it, this is a no-op; if for some
-          # reason it didn't, fall back to the runner's default location.
-          export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
-          mkdir -p "$CCACHE_DIR"
-          echo "CCACHE_DIR=$CCACHE_DIR"
-
           # Pipe through tee so the Actions log captures everything
           # (useful for debugging a build failure without re-running).
           #
@@ -286,10 +299,12 @@ jobs:
           fi
 
           # Print ccache stats so the log shows whether the cache was
-          # actually used (hit/miss ratio). On a first run misses = 100%,
-          # on subsequent runs with the same source you should see hits.
-          echo "=== ccache stats ==="
-          ccache -s 2>&1 || echo "ccache not on PATH (this should not happen)"
+          # actually used (hit/miss ratio). Point ccache at OpenWrt's own
+          # cache dir — $(TOPDIR)/.ccache — because that's where rules.mk
+          # put it during the build. On a first run misses = 100%, on
+          # subsequent runs with the same source you should see hits.
+          echo "=== ccache stats (openwrt/.ccache) ==="
+          CCACHE_DIR="$(pwd)/.ccache" ccache -s 2>&1 || echo "ccache not on PATH (this should not happen)"
 
       # ----------------------------------------------------------------------
       # 6. Vermagic verification (the whole point of this workflow)
@@ -305,20 +320,29 @@ jobs:
 
           # ---- 6.1. Read the vermagic our build produced ----------------
           # OpenWrt writes the vermagic hash into .vermagic inside the
-          # kernel build dir during the kernel compile step. There is
-          # exactly one such file per target.
-          VERMAGIC_FILE=$(find build_dir/linux-* -maxdepth 2 -name '.vermagic' | head -n1)
+          # kernel build dir:
+          #   build_dir/target-<arch>/linux-<subtarget>/linux-<kver>/.vermagic
+          # e.g. for bcm27xx/bcm2711 on 25.x:
+          #   build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711/linux-6.6.x/.vermagic
+          # NOTE: do NOT assume the old `build_dir/linux-*` layout — OpenWrt
+          # 25.x nests everything under build_dir/target-<arch>/ first, and
+          # a glob on build_dir/linux-* finds nothing (this exact failure
+          # happened on the first real run). Search the whole build_dir.
+          VERMAGIC_FILE=$(find build_dir -name '.vermagic' -type f | head -n1)
           if [ -z "$VERMAGIC_FILE" ]; then
             echo "::error::No .vermagic file found under build_dir/ — build did not complete the kernel stage."
+            echo "::error::build_dir layout for debugging:"
+            find build_dir -maxdepth 3 -type d | head -20 >&2 || true
             exit 1
           fi
           PRODUCED_VERMAGIC=$(cat "$VERMAGIC_FILE")
           echo "Produced vermagic:    $PRODUCED_VERMAGIC"
           echo "  (from $VERMAGIC_FILE)"
 
-          # Also pick the kernel version string — useful for the report
-          # and for cross-checking against the manifest.
-          KERNEL_VERSION=$(find build_dir/linux-* -maxdepth 1 -type d -name 'linux-*' | head -n1 | sed 's|.*/linux-||')
+          # Kernel version — derived from the .vermagic file location
+          # (.../linux-<kver>/.vermagic) instead of globbing directories,
+          # so it stays correct regardless of how build_dir is laid out.
+          KERNEL_VERSION=$(basename "$(dirname "$VERMAGIC_FILE")" | sed 's/^linux-//')
           echo "Produced kernel:      $KERNEL_VERSION"
 
           # ---- 6.2. Fetch the official manifest -------------------------

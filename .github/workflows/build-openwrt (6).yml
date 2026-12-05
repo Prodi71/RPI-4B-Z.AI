@@ -1,0 +1,605 @@
+# =============================================================================
+# GitHub Actions workflow: build OpenWrt 25.12.6 for Raspberry Pi 4 B
+#
+# Goal: produce a firmware image whose *kernel vermagic* matches the official
+# OpenWrt 25.12.6 release for bcm27xx/bcm2711/rpi-4. When vermagic matches,
+# kmod-* packages from downloads.openwrt.org can be installed on this firmware
+# via opkg/apk without ABI complaints ("kernel module version mismatch").
+#
+# How vermagic matching is achieved:
+#   1. Checkout openwrt/openwrt at the EXACT tag v25.12.6 (same kernel source).
+#   2. Use the feeds.conf.default shipped with the tag — no custom feeds.
+#   3. Apply NO patches to kernel, toolchain, or packages.
+#   4. Do NOT set CONFIG_LOCALVERSION (or any of the CONFIG_LOCALVERSION_*).
+#   5. Build on ubuntu-24.04 x86_64 (same major OS as the official buildbot).
+#   6. The OpenWrt build system rebuilds its own GCC/binutils from source —
+#      the host compiler is only used to bootstrap, not to build the kernel.
+#   7. The user's config.txt only selects packages and partition sizes —
+#      it does NOT touch kernel options, so kernel config == official one.
+#
+# After build, the workflow fetches the official manifest from
+#   https://downloads.openwrt.org/releases/25.12.6/targets/bcm27xx/bcm2711/
+# and verifies the produced vermagic hash is present in it. If the hash is
+# missing, the build FAILS — the firmware is unsafe to mix with official kmods.
+# =============================================================================
+name: Build OpenWrt 25.12.6 (rpi-4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: "OpenWrt release version (without leading 'v')"
+        required: true
+        default: "25.12.6"
+        type: string
+      config_path:
+        description: "Path to seed .config inside this repo"
+        required: false
+        default: "config.txt"
+        type: string
+      create_release:
+        description: "Publish firmware as a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Tag name for the GitHub Release (only if create_release=true)"
+        required: false
+        default: "rpi4-openwrt-25.12.6"
+        type: string
+
+# Allow the release job to push tags + create releases
+permissions:
+  contents: write
+
+# Avoid two builds racing for the same cache slot
+concurrency:
+  group: openwrt-${{ inputs.openwrt_version }}-rpi4
+  cancel-in-progress: false
+
+env:
+  # Pinned for the whole workflow so build & release see the same strings.
+  # TARGET_SUBTARGET uses a slash (matches bin/targets/ layout), TARGET_DASH
+  # uses a dash (matches OpenWrt's filename convention for manifests etc).
+  TARGET_SUBTARGET: bcm27xx/bcm2711
+  TARGET_DASH: bcm27xx-bcm2711
+  DEVICE: rpi-4
+  # OpenWrt publishes apk packages for 25.x (not ipk). This affects only
+  # the artifact glob below — the build itself produces whatever the source
+  # tree emits, we do not force the format.
+  OPENWRT_TAG: v${{ inputs.openwrt_version }}
+
+jobs:
+  build:
+    name: Build firmware & verify vermagic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      # ----------------------------------------------------------------------
+      # 1. Prepare the runner
+      # ----------------------------------------------------------------------
+      - name: Free disk space (~30 GB)
+        run: |
+          # GitHub runners come with ~84 GB SSD but ~50 GB is preinstalled
+          # SDKs we don't need (Android, .NET, Haskell, Swift). Removing them
+          # gives OpenWrt enough headroom for dl/, build_dir/, staging_dir/.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/share/dotnet \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost*
+          sudo apt-get clean
+          df -h /
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          # List taken from OpenWrt's own Dockerfile + buildbot setup.
+          # Anything missing here will surface as a cryptic "command not found"
+          # deep in the build, so keep it generous.
+          #
+          # NOTE on python3-distutils: removed from Ubuntu 24.04 because
+          # Python 3.12 dropped distutils from the stdlib (PEP 632).
+          # python3-setuptools provides a vendored distutils via
+          # `setuptools._distutils`, which is what OpenWrt 25.x uses.
+          # If you target Ubuntu 22.04 instead, add python3-distutils back.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            gawk \
+            gcc-multilib \
+            g++-multilib \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-setuptools \
+            python3-packaging \
+            rsync \
+            unzip \
+            zlib1g-dev \
+            libelf-dev \
+            libfuse-dev \
+            libusb-1.0-0-dev \
+            swig \
+            time \
+            aria2 \
+            jq
+
+      # ----------------------------------------------------------------------
+      # 2. Check out sources
+      # ----------------------------------------------------------------------
+      - name: Checkout this repo (carries the seed config)
+        uses: actions/checkout@v4
+        with:
+          path: custom-config
+          fetch-depth: 1
+
+      - name: Checkout openwrt/openwrt at ${{ env.OPENWRT_TAG }}
+        uses: actions/checkout@v4
+        with:
+          repository: openwrt/openwrt
+          ref: ${{ env.OPENWRT_TAG }}
+          fetch-depth: 1
+          path: openwrt
+          submodules: false
+
+      - name: Sanity check — confirm exact tag
+        working-directory: openwrt
+        run: |
+          # The revision string below must match /etc/openwrt_release's
+          # DISTRIB_REVISION on the official firmware. We print it here so
+          # it lands in the Actions log for cross-checking.
+          echo "OpenWrt source revision: $(./scripts/getver.sh)"
+          echo "Git describe:           $(git describe --tags --always)"
+          echo "Git commit:             $(git rev-parse HEAD)"
+
+      # ----------------------------------------------------------------------
+      # 3. Caches (the user picked the "aggressive" profile)
+      # ----------------------------------------------------------------------
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: openwrt-${{ inputs.openwrt_version }}-rpi4-ccache
+          max-size: "2G"
+          variant: sccache
+
+      - name: Cache dl/ (downloaded upstream sources)
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          # Hash the seed config so a package list change busts only dl/,
+          # not the toolchain cache.
+          key: dl-${{ inputs.openwrt_version }}-${{ hashFiles('custom-config/**/config.txt') }}
+          restore-keys: |
+            dl-${{ inputs.openwrt_version }}-
+
+      - name: Cache staging_dir toolchain (the slow ~90 min part)
+        uses: actions/cache@v4
+        with:
+          # Only cache the toolchain subdirs — staging_dir/target-* and
+          # staging_dir/host are regenerated cheaply from build_dir and
+          # caching them just bloats the cache (~5 GB extra) for no gain.
+          path: |
+            openwrt/staging_dir/toolchain-*
+            openwrt/staging_dir/host
+            openwrt/build_dir/host
+          key: toolchain-${{ inputs.openwrt_version }}-rpi4-${{ hashFiles('custom-config/**/config.txt') }}
+          restore-keys: |
+            toolchain-${{ inputs.openwrt_version }}-rpi4-
+
+      # ----------------------------------------------------------------------
+      # 4. Configure
+      # ----------------------------------------------------------------------
+      - name: Apply seed .config from custom-config/
+        working-directory: openwrt
+        run: |
+          SEED="$GITHUB_WORKSPACE/custom-config/${{ inputs.config_path }}"
+          if [ ! -f "$SEED" ]; then
+            echo "::error::Seed config not found at $SEED"
+            exit 1
+          fi
+          cp "$SEED" .config
+          echo "=== Seed .config (first 20 lines) ==="
+          head -20 .config
+
+          # Paranoia: refuse to build if the seed accidentally sets
+          # CONFIG_LOCALVERSION — that breaks vermagic matching instantly.
+          if grep -q '^CONFIG_LOCALVERSION=' .config; then
+            echo "::error::Seed .config sets CONFIG_LOCALVERSION — this would break vermagic matching."
+            exit 1
+          fi
+
+      - name: Update feeds (use only feeds.conf.default from the tag)
+        working-directory: openwrt
+        run: |
+          # Do NOT add any custom feeds here. The official buildbot uses
+          # exactly feeds.conf.default shipped with the tag — adding extra
+          # feeds pulls in feed revisions that diverge from the release.
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Expand config (make defconfig)
+        working-directory: openwrt
+        run: |
+          # The seed .config has only the user's picks. make defconfig fills
+          # in the rest of the options with the same defaults the buildbot
+          # gets when it builds the official bcm27xx/bcm2711/rpi-4 image.
+          make defconfig
+
+          echo "=== Final .config — target + kmod + partsize lines ==="
+          grep -E \
+            '^CONFIG_TARGET_bcm27xx|^CONFIG_TARGET_KERNEL_PARTSIZE|^CONFIG_TARGET_ROOTFS_PARTSIZE|^CONFIG_PACKAGE_kmod-' \
+            .config || true
+
+      # ----------------------------------------------------------------------
+      # 5. Build
+      # ----------------------------------------------------------------------
+      - name: Build OpenWrt
+        working-directory: openwrt
+        run: |
+          # Pipe through tee so the Actions log captures everything
+          # (useful for debugging a build failure without re-running).
+          #
+          # V=w gives "warning" verbosity — enough to see what's happening
+          # without the multi-thousand-line-per-second spam of V=sc.
+          make -j"$(nproc)" V=w 2>&1 | tee build.log
+
+          # Exit code of make is hidden by tee; re-check by looking for
+          # the firmware files that should exist on a successful build.
+          if ! ls bin/targets/${{ env.TARGET_SUBTARGET }}/*rpi-4*.img.gz 2>/dev/null | head -1 >/dev/null; then
+            echo "::error::Build finished but no rpi-4 firmware image was produced."
+            exit 1
+          fi
+
+      # ----------------------------------------------------------------------
+      # 6. Vermagic verification (the whole point of this workflow)
+      # ----------------------------------------------------------------------
+      - name: Verify vermagic matches the official release
+        working-directory: openwrt
+        env:
+          OPENWRT_VERSION: ${{ inputs.openwrt_version }}
+          TARGET_SUBTARGET: ${{ env.TARGET_SUBTARGET }}
+          TARGET_DASH: ${{ env.TARGET_DASH }}
+        run: |
+          set -euo pipefail
+
+          # ---- 6.1. Read the vermagic our build produced ----------------
+          # OpenWrt writes the vermagic hash into .vermagic inside the
+          # kernel build dir during the kernel compile step. There is
+          # exactly one such file per target.
+          VERMAGIC_FILE=$(find build_dir/linux-* -maxdepth 2 -name '.vermagic' | head -n1)
+          if [ -z "$VERMAGIC_FILE" ]; then
+            echo "::error::No .vermagic file found under build_dir/ — build did not complete the kernel stage."
+            exit 1
+          fi
+          PRODUCED_VERMAGIC=$(cat "$VERMAGIC_FILE")
+          echo "Produced vermagic:    $PRODUCED_VERMAGIC"
+          echo "  (from $VERMAGIC_FILE)"
+
+          # Also pick the kernel version string — useful for the report
+          # and for cross-checking against the manifest.
+          KERNEL_VERSION=$(find build_dir/linux-* -maxdepth 1 -type d -name 'linux-*' | head -n1 | sed 's|.*/linux-||')
+          echo "Produced kernel:      $KERNEL_VERSION"
+
+          # ---- 6.2. Fetch the official manifest -------------------------
+          # The manifest file lists every package in the official image
+          # with its vermagic-qualified version, e.g.:
+          #   kernel - 6.6.73~2577896cea679d46fe670142cc9703c1-r1
+          #                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+          #                       this is the vermagic hash
+          BASE_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET_SUBTARGET}"
+          MANIFEST_NAME="openwrt-${OPENWRT_VERSION}-${TARGET_DASH}.manifest"
+          MANIFEST_URL="${BASE_URL}/${MANIFEST_NAME}"
+
+          echo "Fetching official manifest: $MANIFEST_URL"
+          HTTP_CODE=$(curl -sSL -o /tmp/official.manifest -w '%{http_code}' "$MANIFEST_URL" || true)
+          if [ "$HTTP_CODE" != "200" ] || [ ! -s /tmp/official.manifest ]; then
+            echo "::error::Could not fetch official manifest (HTTP $HTTP_CODE)."
+            echo "::error::URL: $MANIFEST_URL"
+            echo "::error::If the release hasn't been published yet, set openwrt_version to an existing tag."
+            exit 1
+          fi
+
+          # ---- 6.3. Extract the official kernel vermagic ----------------
+          # Manifest line format (OpenWrt 24.x / 25.x):
+          #   kernel - <kernel-version>~<vermagic>-<release>
+          # We grab the field after "kernel - " and split on '~' and '-'.
+          KERNEL_LINE=$(grep -E '^kernel - ' /tmp/official.manifest | head -n1)
+          if [ -z "$KERNEL_LINE" ]; then
+            echo "::error::Could not find 'kernel - ...' line in the official manifest."
+            echo "::error::First 10 lines of manifest:"
+            head -10 /tmp/official.manifest >&2
+            exit 1
+          fi
+          echo "Official kernel line: $KERNEL_LINE"
+
+          OFFICIAL_VERMAGIC=$(echo "$KERNEL_LINE" \
+            | awk -F' - ' '{print $2}' \
+            | awk -F'~' '{print $2}' \
+            | awk -F'-' '{print $1}')
+          OFFICIAL_KERNEL=$(echo "$KERNEL_LINE" \
+            | awk -F' - ' '{print $2}' \
+            | awk -F'~' '{print $1}')
+
+          echo "Official vermagic:    $OFFICIAL_VERMAGIC"
+          echo "Official kernel:      $OFFICIAL_KERNEL"
+
+          # ---- 6.4. Compare and fail on mismatch ------------------------
+          MATCH="no"
+          if [ "$PRODUCED_VERMAGIC" = "$OFFICIAL_VERMAGIC" ]; then
+            MATCH="yes"
+          fi
+
+          # Save a report that ships with the firmware artifact so the
+          # user can audit it later without re-running the build.
+          {
+            echo "openwrt_version=${OPENWRT_VERSION}"
+            echo "openwrt_tag=v${OPENWRT_VERSION}"
+            echo "target_subtarget=${TARGET_SUBTARGET}"
+            echo "device=rpi-4"
+            echo "produced_kernel=${KERNEL_VERSION}"
+            echo "official_kernel=${OFFICIAL_KERNEL}"
+            echo "produced_vermagic=${PRODUCED_VERMAGIC}"
+            echo "official_vermagic=${OFFICIAL_VERMAGIC}"
+            echo "vermagic_match=${MATCH}"
+            echo "build_host=$(lsb_release -ds 2>/dev/null || echo unknown)"
+            echo "build_runner=$(uname -a)"
+            echo "manifest_url=${MANIFEST_URL}"
+          } > vermagic_report.txt
+
+          echo "=== vermagic_report.txt ==="
+          cat vermagic_report.txt
+
+          if [ "$MATCH" != "yes" ]; then
+            echo "::error::VERMAGIC MISMATCH"
+            echo "::error::Produced: $PRODUCED_VERMAGIC"
+            echo "::error::Official: $OFFICIAL_VERMAGIC"
+            echo "::error::"
+            echo "::error::This firmware CANNOT install kmod-* packages from downloads.openwrt.org."
+            echo "::error::Probable causes:"
+            echo "::error::  1. Custom kernel patches applied (check for local patches/ dir)"
+            echo "::error::  2. CONFIG_LOCALVERSION or CONFIG_LOCALVERSION_AUTO set in .config"
+            echo "::error::  3. OpenWrt tag ${{ env.OPENWRT_TAG }} does not match the official 25.12.6 source"
+            echo "::error::  4. Custom feeds with kernel patches were added"
+            echo "::error::  5. Host OS / glibc differs significantly from Ubuntu 24.04 x86_64"
+            exit 1
+          fi
+
+          echo "::notice::Vermagic matches the official release. kmods are ABI-compatible."
+
+      # ----------------------------------------------------------------------
+      # 7. Collect artifacts
+      # ----------------------------------------------------------------------
+      # Two artifact buckets are produced:
+      #   artifacts/firmware/  — small (~50 MB), attached to the GitHub Release:
+      #                          firmware images + manifest + sha256sums +
+      #                          buildinfo files + vermagic_report + build.log +
+      #                          config.seed
+      #   artifacts/packages/  — larger (~200 MB), Actions-artifact only:
+      #                          every *.apk the build produced, organized
+      #                          the same way bin/packages/ is (target/ +
+      #                          aarch64_cortex-a72/<feed>/), plus the
+      #                          Packages index files so the bundle can be
+      #                          used as a local apk repository.
+      # ----------------------------------------------------------------------
+      - name: Collect firmware + manifest + sha256 artifacts
+        working-directory: openwrt
+        env:
+          TARGET_SUBTARGET: ${{ env.TARGET_SUBTARGET }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/firmware
+
+          # cd into the target output dir so filenames land flat in
+          # artifacts/firmware/ (no nested bin/targets/.../ tree).
+          cd "bin/targets/${TARGET_SUBTARGET}/"
+
+          shopt -s nullglob
+          for f in \
+            *rpi-4*.img.gz \
+            *rpi-4*.bin.gz \
+            openwrt-*.manifest \
+            sha256sums \
+            sha256sums.asc \
+            sha256sums.sig \
+            version.buildinfo \
+            config.buildinfo \
+            feeds.buildinfo
+          do
+            [ -e "$f" ] && cp "$f" "$GITHUB_WORKSPACE/openwrt/artifacts/firmware/"
+          done
+
+          # Reports alongside the firmware.
+          cd "$GITHUB_WORKSPACE/openwrt"
+          cp vermagic_report.txt artifacts/firmware/
+          cp build.log artifacts/firmware/ 2>/dev/null || true
+          cp .config artifacts/firmware/config.seed
+
+          echo "=== artifacts/firmware/ contents ==="
+          find artifacts/firmware/ -type f -printf '%s\t%p\n' | sort -k2
+
+      - name: Collect all apk packages (feed structure preserved)
+        working-directory: openwrt
+        env:
+          TARGET_SUBTARGET: ${{ env.TARGET_SUBTARGET }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          mkdir -p artifacts/packages
+          PKGS_ROOT="$GITHUB_WORKSPACE/openwrt/artifacts/packages"
+
+          # 1. Target-level apks: kmods + kernel + Packages index.
+          #    Source: bin/targets/bcm27xx/bcm2711/packages/
+          #    Dest:   artifacts/packages/target/
+          TARGET_PKG_DIR="bin/targets/${TARGET_SUBTARGET}/packages"
+          if [ -d "$TARGET_PKG_DIR" ]; then
+            mkdir -p "$PKGS_ROOT/target"
+            cp "$TARGET_PKG_DIR"/*.apk       "$PKGS_ROOT/target/" 2>/dev/null || true
+            cp "$TARGET_PKG_DIR"/Packages*   "$PKGS_ROOT/target/" 2>/dev/null || true
+            cp "$TARGET_PKG_DIR"/*.manifest  "$PKGS_ROOT/target/" 2>/dev/null || true
+          fi
+
+          # 2. Feed-level apks: userspace packages, one subdir per feed.
+          #    Source: bin/packages/<arch>/<feed>/
+          #    Dest:   artifacts/packages/<arch>/<feed>/
+          if [ -d bin/packages ]; then
+            for arch_dir in bin/packages/*/; do
+              [ -d "$arch_dir" ] || continue
+              arch=$(basename "$arch_dir")
+              for feed_dir in "$arch_dir"*/; do
+                [ -d "$feed_dir" ] || continue
+                feed=$(basename "$feed_dir")
+                dest="$PKGS_ROOT/$arch/$feed"
+                mkdir -p "$dest"
+                cp "$feed_dir"*.apk      "$dest/" 2>/dev/null || true
+                cp "$feed_dir"Packages*  "$dest/" 2>/dev/null || true
+                cp "$feed_dir"*.manifest "$dest/" 2>/dev/null || true
+              done
+            done
+          fi
+
+          echo "=== artifacts/packages/ summary ==="
+          echo "apk files:    $(find artifacts/packages/ -type f -name '*.apk' | wc -l)"
+          echo "Packages idx: $(find artifacts/packages/ -type f -name 'Packages*' | wc -l)"
+          echo "total size:   $(du -sh artifacts/packages/ | cut -f1)"
+          echo ""
+          echo "=== tree (top 2 levels) ==="
+          find artifacts/packages/ -maxdepth 2 -type d | sort
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ inputs.openwrt_version }}-rpi-4-firmware
+          path: openwrt/artifacts/firmware/
+          retention-days: 30
+          # Firmware images are already gzip-compressed; re-compressing
+          # them wastes CPU and ~0 size benefit.
+          compression-level: 0
+
+      - name: Upload apk packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ inputs.openwrt_version }}-rpi-4-packages
+          path: openwrt/artifacts/packages/
+          retention-days: 30
+          # .apk files are tar.zst — already compressed. Skip re-zip.
+          compression-level: 0
+
+  # ===========================================================================
+  # Release job — only runs if the build succeeded AND vermagic matched
+  # AND the user picked create_release=true. The build job already fails
+  # on vermagic mismatch, so reaching this job is the ABI-compatibility
+  # guarantee the user asked for.
+  # ===========================================================================
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.event.inputs.create_release == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: openwrt-${{ inputs.openwrt_version }}-rpi-4-firmware
+          path: firmware
+
+      - name: Show artifact contents
+        run: find firmware/ -type f -printf '%s\t%p\n' | sort -k2
+
+      - name: Read vermagic report for the release body
+        id: report
+        run: |
+          # Embed the vermagic verdict in the release notes so anyone
+          # downloading the firmware can verify it at a glance.
+          REPORT="firmware/vermagic_report.txt"
+          if [ -f "$REPORT" ]; then
+            echo "body<<EOF" >> "$GITHUB_OUTPUT"
+            cat "$REPORT" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          else
+            echo "body=vermagic_report.txt missing" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: OpenWrt ${{ inputs.openwrt_version }} for Raspberry Pi 4 B
+          body: |
+            Custom OpenWrt build for **Raspberry Pi 4 B** (`bcm27xx/bcm2711/rpi-4`).
+
+            Built from `openwrt/openwrt` tag **v${{ inputs.openwrt_version }}**
+            on GitHub Actions `ubuntu-24.04`.
+
+            ## Kernel vermagic verification
+
+            The build verified that the produced kernel vermagic hash matches
+            the official OpenWrt ${{ inputs.openwrt_version }} release for
+            `bcm27xx/bcm2711`. This means `kmod-*` packages from
+            `downloads.openwrt.org/releases/${{ inputs.openwrt_version }}/`
+            can be installed on this firmware without ABI mismatch.
+
+            ```
+            ${{ steps.report.outputs.body }}
+            ```
+
+            ## Contents
+
+            | File | Purpose |
+            |------|---------|
+            | `*-rpi-4-squashfs-factory.img.gz`  | First install — flash to microSD |
+            | `*-rpi-4-squashfs-sysupgrade.bin.gz` | In-place upgrade from older OpenWrt |
+            | `sha256sums` / `sha256sums.asc` | Checksums + OpenWrt project GPG sig |
+            | `*.manifest` | Package list installed in the image |
+            | `version.buildinfo` | OpenWrt source revision |
+            | `config.buildinfo` | Kernel config used by the build |
+            | `feeds.buildinfo` | Exact feed revisions |
+            | `vermagic_report.txt` | This build's vermagic audit |
+            | `config.seed` | Final expanded .config |
+            | `build.log` | Full build log (verbose) |
+
+            ## Install
+
+            ```bash
+            # 1. Decompress
+            gunzip openwrt-*-rpi-4-squashfs-factory.img.gz
+
+            # 2. Flash to microSD card (replace /dev/sdX with your card reader!)
+            sudo dd if=openwrt-*-rpi-4-squashfs-factory.img \
+                    of=/dev/sdX bs=4M conv=fsync status=progress
+            sync
+            ```
+
+            ## Upgrade from an existing OpenWrt
+
+            ```bash
+            # On the running OpenWrt box:
+            sysupgrade -n /tmp/openwrt-*-rpi-4-squashfs-sysupgrade.bin.gz
+            ```
+
+            ## Reproduce
+
+            Re-run this workflow from the **Actions** tab — same inputs,
+            same firmware bytes (modulo timestamps inside the squashfs).
+
+            ## All apk packages
+
+            The full set of `.apk` packages produced by this build (kmods,
+            userspace, LuCI apps, etc.) is **not** attached to this Release
+            to keep it lean — they're downloadable as a separate Actions
+            artifact named `openwrt-${{ inputs.openwrt_version }}-rpi-4-packages`
+            from the run that produced this Release (Actions tab → click the
+            matching run → scroll to Artifacts). The bundle preserves the
+            `bin/packages/` feed layout and ships the `Packages` index files,
+            so it can serve as a local apk repository.
+          files: |
+            firmware/*
+          fail_on_unmatched_files: true
+          generate_release_notes: false

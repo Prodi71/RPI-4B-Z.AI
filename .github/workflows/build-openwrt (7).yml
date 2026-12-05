@@ -164,11 +164,17 @@ jobs:
       # 3. Caches (the user picked the "aggressive" profile)
       # ----------------------------------------------------------------------
       - name: Restore ccache
+        # Use ccache (NOT sccache): OpenWrt's build system has native
+        # ccache support via CONFIG_CCACHE=y and its toolchain wrappers
+        # invoke `ccache gcc`. sccache is built for Rust/LLVM and would
+        # never be called for OpenWrt's C/C++ cross-compilation, leaving
+        # its cache dir empty — which is exactly the "Path Validation
+        # Error: path does not exist" failure we hit before.
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: openwrt-${{ inputs.openwrt_version }}-rpi4-ccache
           max-size: "2G"
-          variant: sccache
+          variant: ccache
 
       - name: Cache dl/ (downloaded upstream sources)
         uses: actions/cache@v4
@@ -216,6 +222,14 @@ jobs:
             exit 1
           fi
 
+          # Enable OpenWrt's native ccache support so compiler invocations
+          # go through `ccache gcc`. Combined with the ccache-action above
+          # (which sets CCACHE_DIR=~/.ccache), this is what actually fills
+          # the cache. Without CONFIG_CCACHE=y the build ignores ccache
+          # entirely and the post-job save fails with "path does not exist".
+          echo "CONFIG_CCACHE=y" >> .config
+          echo "Added CONFIG_CCACHE=y to .config"
+
       - name: Update feeds (use only feeds.conf.default from the tag)
         working-directory: openwrt
         run: |
@@ -243,7 +257,20 @@ jobs:
       # ----------------------------------------------------------------------
       - name: Build OpenWrt
         working-directory: openwrt
+        # CCACHE_DIR, CCACHE_COMPRESS etc. are exported by
+        # hendrikmuhs/ccache-action in the earlier step via $GITHUB_ENV,
+        # so they are already in this step's environment — do NOT re-set
+        # them here, because that would overwrite a possibly-empty
+        # ${{ env.CCACHE_DIR }} reference and break OpenWrt's ccache
+        # lookup.
         run: |
+          # Belt-and-suspenders: make sure CCACHE_DIR is visible to `make`.
+          # If ccache-action already set it, this is a no-op; if for some
+          # reason it didn't, fall back to the runner's default location.
+          export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR"
+
           # Pipe through tee so the Actions log captures everything
           # (useful for debugging a build failure without re-running).
           #
@@ -257,6 +284,12 @@ jobs:
             echo "::error::Build finished but no rpi-4 firmware image was produced."
             exit 1
           fi
+
+          # Print ccache stats so the log shows whether the cache was
+          # actually used (hit/miss ratio). On a first run misses = 100%,
+          # on subsequent runs with the same source you should see hits.
+          echo "=== ccache stats ==="
+          ccache -s 2>&1 || echo "ccache not on PATH (this should not happen)"
 
       # ----------------------------------------------------------------------
       # 6. Vermagic verification (the whole point of this workflow)

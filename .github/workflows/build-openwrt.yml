@@ -23,9 +23,11 @@
 #      kmod-*, CONFIG_LOCALVERSION, ...) is a hard error BEFORE the build.
 #   5. A pre-build guard verifies the expanded .config against the official
 #      config.buildinfo: every official line must have survived `make
-#      defconfig` verbatim, ~1200 kmods must be selected, and the critical
-#      lines must be present. This fails in minutes instead of after a
-#      90-minute build.
+#      defconfig` verbatim (userspace PACKAGE_* lines dropped by a host's
+#      kconfig are auto-repaired first — see the README, trap 3), ~1200
+#      kmods must be selected, seed picks that carry Kernel-Config
+#      metadata are rejected, and the critical lines must be present.
+#      This fails in minutes instead of after a 90-minute build.
 #   6. After the build, the produced .vermagic is compared against the
 #      official manifest — the final, ground-truth gate.
 #
@@ -361,10 +363,62 @@ jobs:
           # The composed .config expands to the full ~8000-line config.
           make defconfig
 
+          # Options we deliberately do NOT take verbatim from the official
+          # config (SDK-family tarball products / partition sizes) — shared
+          # by the repair pass (6.0) and the survival check (6.1).
+          SDK_FILTER='^(CONFIG_(SDK|SDK_LLVM_BPF|IB|MAKE_TOOLCHAIN)=|# CONFIG_(SDK|SDK_LLVM_BPF|IB|MAKE_TOOLCHAIN) is not set|CONFIG_TARGET_(KERNEL|ROOTFS)_PARTSIZE=)'
+
+          # ---- 6.0. REPAIR: re-add PACKAGE selections kconfig dropped -----
+          # On some CI hosts (observed on ubuntu-24.04 runners) make defconfig
+          # silently drops userspace PACKAGE_* selections from the expanded
+          # .config — in the observed case the entire LuCI menu vanished,
+          # although the very same tree/feeds/.config expand correctly on
+          # other hosts and in the official buildbot. PACKAGE_* lines never
+          # influence the kernel .config (vermagic is not affected by this
+          # at all), and the build reads .config directly (rules.mk does
+          # "-include .config"), so re-adding the lost lines verbatim
+          # restores the intended package set without any risk to the
+          # kernel-config reproduction.
+          REPAIR_SRC="$(grep -vE "$SDK_FILTER" official.config.buildinfo; grep -E '^CONFIG_PACKAGE_.*(y|m)$' seed.overrides || true)"
+          REPAIR=""
+          while IFS= read -r line; do
+            case "$line" in
+              'CONFIG_PACKAGE_'*'='*) ;;
+              *) continue ;;
+            esac
+            grep -qxF "$line" .config && continue
+            pkg="${line#CONFIG_PACKAGE_}"; pkg="${pkg%%=*}"
+            if ! grep -qFx "Package: $pkg" tmp/.packageinfo; then
+              if grep -qxF "$line" official.config.buildinfo; then
+                echo "::error::Official package '$pkg' is not in tmp/.packageinfo — feeds are broken."
+                exit 1
+              fi
+              continue
+            fi
+            REPAIR="${REPAIR}${line}
+          "
+          done <<< "$REPAIR_SRC"
+          REPAIR="$(printf '%s' "$REPAIR" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')"
+          if [ -n "$REPAIR" ]; then
+            if printf '%s\n' "$REPAIR" | grep -qvE '^CONFIG_PACKAGE_[A-Za-z0-9:_.+-]+=(y|m)$'; then
+              echo "::error::Non-package lines were lost in make defconfig — aborting (vermagic risk):"
+              printf '%s\n' "$REPAIR" | sed 's/^/::error::  /'
+              exit 1
+            fi
+            {
+              echo ""
+              echo "# --- auto-repair: userspace package selections dropped by make"
+              echo "# --- defconfig on this host; re-added verbatim (kernel config"
+              echo "# --- and vermagic are not affected) ---"
+              printf '%s\n' "$REPAIR"
+            } >> .config
+            echo "::warning::Re-added $(printf '%s\n' "$REPAIR" | wc -l) package selections that make defconfig dropped on this host:"
+            printf '%s\n' "$REPAIR" | sed 's/^/::warning::  /'
+          fi
+
           FAIL=0
 
           # ---- 6.1. MISSING: official selections must survive verbatim ------
-          SDK_FILTER='^(CONFIG_(SDK|SDK_LLVM_BPF|IB|MAKE_TOOLCHAIN)=|# CONFIG_(SDK|SDK_LLVM_BPF|IB|MAKE_TOOLCHAIN) is not set|CONFIG_TARGET_(KERNEL|ROOTFS)_PARTSIZE=)'
           MISSING=$(grep -vE "$SDK_FILTER" official.config.buildinfo | grep -xvFf .config - || true)
           if [ -n "$MISSING" ]; then
             echo "::error::Lines from the OFFICIAL config.buildinfo did not survive make defconfig:"
@@ -410,7 +464,26 @@ jobs:
             echo "::warning::  — a package that truly doesn't exist in this release is skipped."
           fi
 
-          # ---- 6.4. Critical line asserts ------------------------------------
+          # ---- 6.4. Seed picks that would change the kernel .config -------
+          # A handful of userspace packages (libgpiod, frr-bgpd, fscrypt,
+          # nu801, ...) carry Kernel-Config: entries in their metadata;
+          # selecting them alters the kernel .config and with it the
+          # vermagic. kmod-* selections are fine — ALL_KMODS=y already makes
+          # every kmod =m in the official kernel, so picking one =y merely
+          # installs it into the image.
+          BAD_KERNEL_PKGS=""
+          while IFS= read -r p; do
+            case "$p" in kmod-*) continue ;; esac
+            grep -qxF "CONFIG_PACKAGE_${p}=y" seed.overrides && BAD_KERNEL_PKGS="${BAD_KERNEL_PKGS} ${p}"
+            grep -qxF "CONFIG_PACKAGE_${p}=m" seed.overrides && BAD_KERNEL_PKGS="${BAD_KERNEL_PKGS} ${p}"
+          done < <(awk '/^Package: /{pkg=$2} /^Kernel-Config:/{print pkg}' tmp/.packageinfo | sort -u)
+          if [ -n "${BAD_KERNEL_PKGS:-}" ]; then
+            echo "::error::Seed selects package(s) with Kernel-Config entries — they change the kernel .config and break the vermagic match:${BAD_KERNEL_PKGS}"
+            echo "::error::Remove them from the seed, or accept that the firmware cannot install official kmods."
+            FAIL=1
+          fi
+
+          # ---- 6.5. Critical line asserts ------------------------------------
           check() { # <line> <description>
             if grep -qxF "$1" .config; then
               echo "OK: $2 ($1)"

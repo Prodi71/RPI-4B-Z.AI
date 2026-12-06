@@ -91,10 +91,10 @@ userspace packages are installed into the image.
 | **Base `.config` on the official `config.buildinfo`** downloaded from `downloads.openwrt.org` (checksum-verified against the official `sha256sums`) | The build starts from the exact config the official buildbot used — including `CONFIG_ALL_KMODS=y`, `CONFIG_TARGET_MULTI_PROFILE`, `# CONFIG_KERNEL_KALLSYMS is not set`, `CONFIG_KERNEL_BUILD_USER/DOMAIN`, `CONFIG_VERSION_REPO`, ... |
 | **Pin feeds to the exact commits from the official `feeds.buildinfo`** | Feed branch HEADs drift over time (renames/removals); the pinned commits are what the official image was built against |
 | **Seed allowlist**: the seed may only add `CONFIG_PACKAGE_*` selections (userspace) and change partition sizes; deselecting any `kmod-*`/`kernel` or touching `CONFIG_KERNEL_*`/target options is a hard error | Any kernel-config change breaks the vermagic; the error happens in seconds, not after a 90-minute build |
-| **Pre-build guard**: after `make defconfig`, every line of the official config must have survived verbatim, ~1200 kmods must be selected, and critical lines are asserted | Catches config divergence *before* the expensive build |
+| **Pre-build guard + auto-repair**: after `make defconfig`, every line of the official config must be present (userspace `PACKAGE_*` lines that the host's kconfig dropped are re-added verbatim first — see trap 3 below), ~1200 kmods must be selected, and critical lines are asserted | Catches config divergence *before* the expensive build, and survives a host-specific kconfig quirk |
 | Post-build verification against the official `*.manifest` | The ground-truth gate: the produced `.vermagic` must equal the official one or the job fails |
 
-#### Two traps worth knowing about (both hit during development)
+#### Four traps worth knowing about (all hit during development)
 
 1. **The single-profile device line.** `CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y`
    looks innocent, but the official config uses multi-profile mode
@@ -108,6 +108,37 @@ userspace packages are installed into the image.
    the default variant and demotes your pick to `=m` (built, not installed).
    The seed therefore also carries
    `# CONFIG_PACKAGE_wpad-basic-mbedtls is not set`.
+3. **The vanishing LuCI menu (host-specific kconfig quirk).** On some CI
+   hosts (observed on `ubuntu-24.04` runners) `make defconfig` silently
+   drops *userspace* `PACKAGE_*` selections from the expanded `.config` —
+   in the observed case the entire LuCI menu vanished, so the built image
+   would have had no web UI at all. The very same tree, feeds and input
+   `.config` expand correctly on other hosts and in the official buildbot
+   (the official image ships LuCI), and the pre-build guard exists precisely
+   because this went unnoticed in earlier runs. The guard now auto-repairs
+   the damage: any `CONFIG_PACKAGE_*` line (official or from your seed)
+   that `make defconfig` dropped is appended back to `.config` verbatim.
+   This is safe by construction:
+   - `PACKAGE_*` lines never influence the kernel `.config` — the kernel
+     config (and thus the vermagic) is generated from the target defaults
+     plus `CONFIG_KERNEL_*`/`CONFIG_TARGET_*` options only;
+   - the build system reads `.config` directly (`rules.mk` does
+     `-include .config`), so the re-added selections are honoured;
+   - if anything *other* than a package line goes missing, or if a package
+     is missing from the feed index itself, the guard fails hard instead.
+   Side effect on affected hosts: `make` prints a cosmetic
+   `WARNING: your configuration is out of sync. Please run make menuconfig,
+   oldconfig or defconfig!` before every target — this is the runner's own
+   re-check discovering the re-added lines. It is harmless and does not
+   affect the build result or the vermagic.
+4. **Userspace packages that carry `Kernel-Config:` metadata.** A handful
+   of non-kmod packages (`libgpiod`, `frr-bgpd`, `fscrypt`, `nu801`, ...)
+   attach kernel options to themselves. Selecting one in the seed changes
+   the kernel `.config` and therefore the vermagic — the workflow rejects
+   such seed lines *before* the build instead of failing the post-build
+   vermagic comparison 90 minutes later. Picking `kmod-*` packages is
+   explicitly fine: `CONFIG_ALL_KMODS=y` already makes every kmod `=m` in
+   the official kernel, so a `=y` pick merely installs it into the image.
 
 ### How the workflow verifies the match
 
@@ -136,6 +167,7 @@ the official kmod feed URL for this vermagic
 | `# CONFIG_PACKAGE_<userspace> is not set` deselects | `# CONFIG_PACKAGE_kmod-* is not set` / kernel-package deselects |
 | `CONFIG_TARGET_KERNEL_PARTSIZE=` / `CONFIG_TARGET_ROOTFS_PARTSIZE=` | `CONFIG_LOCALVERSION*`, target options, `CONFIG_ALL*`, feeds, developer options |
 | — | the single-profile line `CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y` (kills `MULTI_PROFILE`; see the trap above) |
+| — | userspace packages that carry `Kernel-Config:` metadata (`libgpiod`, `frr-bgpd`, `fscrypt`, `nu801`, …) — they change the kernel `.config` and the vermagic (see trap 4) |
 
 Notes on packages:
 
